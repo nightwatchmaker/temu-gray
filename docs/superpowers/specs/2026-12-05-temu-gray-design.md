@@ -252,7 +252,8 @@ one truly required, and even that has a bundled placeholder.
 Settings screen (long-press the avatar, or a gear that fades in on tap):
 - DeepSeek API key, ElevenLabs API key — stored in the **Keychain** (file fallback if
   the ad-hoc signature denies it, see Signing), never in UserDefaults, never logged.
-- DeepSeek model (default `deepseek-chat`), system prompt/persona (default in
+- DeepSeek model (default `deepseek-flash`, thinking mode explicitly disabled for
+  voice latency), system prompt/persona (default in
   code), ElevenLabs voice ID (with a "list voices" picker from `/v1/voices`),
   wake phrase (default "hey temu gray"), VAD sensitivity, "test voice" button.
 - "Remember things" toggle, a memory screen listing stored facts (delete one, forget
@@ -346,8 +347,38 @@ summaries   one short digest per past session, written when a session ages out
 - **Inspectable**: the same list is what makes the memory debuggable over the debug
   overlay — "why did it say that" has an answer on screen.
 
-Why not embeddings: DeepSeek offers no embedding endpoint, and a vector DB in the app
-adds a dependency and a per-turn cost for a device that will hold a few thousand facts
+### Context compression (Hermes-style)
+
+`deepseek-flash` has a 1M context, so the limit is never the problem — cost and
+latency are. The app therefore enforces its own ~8k-token input budget per turn:
+
+```
+[ persona + pinned facts ]   stable prefix, unchanged turn to turn  -> prompt-cache hits
+[ rolling recap           ]  compressed older turns, <= 300 words
+[ last 12 turns verbatim  ]
+[ top-8 recalled facts    ]
+[ new utterance           ]
+```
+
+When the assembled verbatim window would exceed the budget, **between turns**:
+
+1. take the oldest half of the verbatim turns,
+2. merge them into the existing recap with one DeepSeek call
+   ("merge into a <=300 word recap, keep names, plans, preferences, open threads,
+   drop small talk"),
+3. store the new recap in `summaries` for the current session, drop those turns from
+   the verbatim window, keep the newest 12.
+
+So it degrades gracefully instead of falling off a cliff: recent conversation stays
+word-for-word, older conversation stays as a summary, durable facts live separately
+in `facts` and never get compressed away. Compression never happens mid-reply, never
+touches the pinned block (which keeps the prompt cache warm), and is skipped entirely
+if the "remember things" toggle is off. The debug overlay shows the estimated token
+count and the last compression result.
+
+### Why not embeddings
+
+DeepSeek offers no embedding endpoint, and a vector DB in the app adds a dependency and a per-turn cost for a device that will hold a few thousand facts
 at most. FTS5 + importance + recency is enough at this scale, and it runs on the CI
 runner so it is testable without a device.
 
@@ -388,6 +419,10 @@ the screen exactly with no letterboxing and nothing is cropped. Orientation lock
   the same frame enum the PNG renderer uses, so debug mode genuinely exercises the
   production path.
 - ConversationStore: turn cap, system prompt always first, wake phrase stripped.
+- Compression: verbatim window over budget → oldest half merged into a ≤300-word
+  recap, newest 12 turns kept verbatim, recap persists across relaunch, pinned block
+  untouched (cache-friendly), and a second compression re-merges rather than
+  duplicating. Off when "remember things" is off.
 - MemoryStore: schema creation + migration, turn append, fact insert/dedupe by
   Jaccard, FTS5 recall ordering (relevance beats recency, recency breaks ties),
   pruning at the 2000 cap, credential refusal, summary trigger after 6h idle,
@@ -413,6 +448,12 @@ call or answered by the owner.
 - Full-frame swapping instead of a layered body/eyes/mouth composite: the owner
   draws four complete frames, so there is nothing to align at runtime and no way
   for a layer to drift. (Owner's call, and the simpler architecture.)
+- Memory is not a vector store: FTS5 + importance + recency, because DeepSeek has no
+  embedding endpoint and the fact count is small. Compression is Hermes-style
+  (recap + verbatim tail) because a 1M window does not make resending 1M tokens free.
+- `deepseek-flash` with thinking mode off: thinking mode adds seconds of latency
+  before the first spoken word, which for a talking avatar is worse than a
+  slightly shallower answer.
 - `AvatarCore` as a separate SPM package: without a Mac, the only code we can
   prove is code that runs under `swift test` in CI.
 - Art loaded from `Documents/Avatar` before bundle, so the owner can iterate on
