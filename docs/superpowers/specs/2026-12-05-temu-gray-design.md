@@ -1,0 +1,325 @@
+# Temu Gray — AI PNGTuber for iPad
+
+Design doc. 2026-12-05. Status: awaiting owner approval.
+
+## Intent
+
+A fullscreen animated PNGTuber that lives on the iPad. It sits there blinking, hears
+its wake phrase ("hey temu gray" / "temu gray"), thinks with DeepSeek, talks back
+through ElevenLabs voice, and its mouth moves in time with its own speech.
+
+The point is the *presence* — a character on a screen that answers when spoken to,
+without a keyboard, a chat box, or a browser tab. Owner's own artwork, so it looks
+like their character, not a generic avatar.
+
+## Goals
+
+1. Wake-phrase driven, hands free. No tapping to talk after setup.
+2. Fullscreen avatar with 4-state animation (blink x mouth) and mouth movement
+   driven by the actual TTS audio, not a fake timer.
+3. Real conversation: DeepSeek replies, multi-turn memory within a session.
+4. Owner's own art, swappable on-device without rebuilding the app.
+5. Installable as a normal home-screen app on a jailbroken iPad, built by CI.
+
+## Non-goals
+
+- Not a VTube Studio / Veadotube replacement. No face tracking, no OBS output,
+  no camera at all.
+- No streaming to a stream overlay.
+- No on-device local LLM, no offline mode.
+- No multi-character, no voice cloning UI, no lip-sync phoneme accuracy
+  (open/closed mouth only, by amplitude).
+- No App Store distribution.
+
+## Anti-goals
+
+- A build that only compiles on someone's Mac. CI must be the only compile path.
+- Keys baked into the binary or the repo.
+- An avatar that animates to a metronome while the audio plays separately, or a
+  mouth that flaps during silence.
+- A wake matcher so strict that normal STT drift ("temu grey", "team a gray")
+  makes it deaf, or so loose that it answers the TV.
+
+## Constraints
+
+- **No macOS here.** Host is Linux (CachyOS). Xcode does not exist locally, so
+  GitHub Actions macOS runners are the only compile/test loop. Every iteration
+  is a push. This makes the CI config a first-class part of the design, and it
+  pushes logic out of view code into a testable Swift package.
+- **Device**: iPad 7 (A10), jailbroken. Jailed-install concerns (7-day expiry,
+  3-app cap) do not apply. Ad-hoc signed IPA is enough; AppSync/ldid will take it.
+- **Minimum iOS 16.0** so the app is not tied to one OS version.
+- **API cost discipline**: idle must cost nothing (this is why wake detection is
+  local VAD, not always-on streaming STT).
+- ElevenLabs TTS/STT and DeepSeek chat are the only network dependencies.
+
+## Locked in from the owner (2026-12-05)
+
+- **Always foreground.** The iPad sits propped up, screen on. `isIdleTimerDisabled = true`,
+  no `UIBackgroundModes`, no keep-alive session, no background capture. Not frontmost
+  means not listening, and that is fine.
+- **Canvas 1536x2048**, 4:3 portrait, orientation locked, drawn edge-to-edge.
+- **ElevenLabs Starter.** Flash v2.5 TTS is on it. Anything the plan rejects (e.g.
+  `keyterms`, or `scribe_v3` if it is not available) degrades automatically: on a
+  400/422 naming an unsupported parameter, drop that parameter, retry once, and
+  remember it for the rest of the run. Wake tolerance then rests on the fuzzy matcher,
+  which is the primary path anyway.
+- **No background listening, no barge-in in v1.** Tap the avatar to interrupt.
+
+## Approaches considered
+
+### A. Distribution
+
+| Way | Trade |
+|---|---|
+| PWA in Safari, add-to-home-screen | Works today, zero build. But Safari throttles background audio, mic gets torn down on tab switch, no control over the audio session, and the "app" is visibly a web page. |
+| **Native SwiftUI IPA, built in GitHub Actions, installed on the jailbroken device** | Real AVFoundation audio session, real animation timing, real app icon, background audio behave correctly. Cost: no local compile loop, so CI does the compiling. **Chosen.** |
+| WKWebView shell around a web UI | Mixes both sets of problems: still a web app's audio behaviour, still needs the CI build. |
+
+### B. Wake detection
+
+| Way | Trade |
+|---|---|
+| On-device Apple Speech keyword spotting | Free and instant, but it is the flakiest thing to debug remotely, needs an on-device model download, and false-triggers in noise. |
+| Always-on ElevenLabs Realtime streaming | Snappiest, allows barge-in, but bills every minute the app is open and adds a websocket lifecycle to babysit. |
+| **Local VAD + one ElevenLabs STT call per utterance** | Idle costs $0, one round trip, fewest moving parts, and the wake phrase is matched against a real transcript so drift tolerance is a pure function we can unit test. **Chosen for v1.** |
+
+The pipeline is split behind protocols (`Transcriber`, `Brain`, `Speaker`) so the
+Realtime route can be added later as a second `Transcriber` without touching the
+animation, chat or UI code.
+
+## Architecture
+
+```
+                 mic (AVAudioEngine input tap, 16kHz mono Int16)
+                        |
+                   VoiceActivityDetector      (pure logic, testable)
+                        |  utterance boundary
+                   UtteranceRecorder          (writes 16k mono WAV)
+                        |
+                   ElevenLabsSTT  --->  Transcript
+                        |
+                   WakeMatcher               (pure logic, testable)
+                        |  wake found -> strip phrase -> command text
+                   ConversationStore         (rolling turns, system prompt)
+                        |
+                   DeepSeekClient  (SSE stream) ---> sentences
+                        |
+                   ElevenLabsTTS  (one request per sentence, /stream)
+                        |
+                   SpeechQueue -> AudioEnvelope (pure logic) -> MouthDriver
+                        |
+                   AvatarView (4 layers, Core Animation)
+```
+
+Everything boxed above as "pure logic" lives in the `AvatarCore` Swift package,
+which has unit tests and runs on the macOS runner with `swift test`. That is the
+part of the app we can actually verify without a device.
+
+### State machine (single source of truth for the UI)
+
+```
+idle ──VAD speech──> listening ──silence──> thinking
+  ^                                            |
+  |                                            v
+  └──playback done── speaking <──first audio── queueing
+```
+- `idle` — blinking, mouth closed, subtle status dot.
+- `listening` — pulsing ring, eyes open. Entered the moment VAD fires, so it
+  feels responsive even though the reply takes a second.
+- `thinking` — eyes look "away"/half-lidded, dots animation.
+- `queueing` / `speaking` — mouth driven by envelope.
+- `error` — one soft line of text, back to `idle` on the next VAD burst.
+
+### Voice activity detection
+
+Energy + zero-crossing on 20ms frames from the input tap:
+- speech starts when short-term RMS exceeds `noiseFloor * startFactor` for 3
+  consecutive frames; noise floor is an adaptive EMA so a fan or an AC adapts out.
+- speech ends after 700ms of frames below `noiseFloor * endFactor`.
+- utterances shorter than 250ms are dropped (coughs, taps).
+- max utterance 15s, then it force-ends and proceeds.
+All thresholds live in one `VADConfig` struct so they can be tuned from the
+settings screen without a rebuild (and asserted in tests).
+
+### Wake matching
+
+Normalize the transcript (lowercase, strip punctuation, collapse spaces), then:
+1. exact-phrase contains, at any position;
+2. else fuzzy: sliding window over the words, Levenshtein distance against the
+   wake phrase's word count ±1, accept if normalized edit distance ≤ 0.25.
+3. `keyterms` on the STT request is seeded with the wake phrase, which the API
+   supports specifically for this ("bias the transcription towards these words").
+If the transcript *is only* the wake phrase, play the ack chime and go straight
+back to `listening` for the actual question. Otherwise the remainder after the
+phrase is the command. Empty remainder after stripping ("hey temu gray, um") is
+treated as the ack-only case.
+
+### Talking
+
+- DeepSeek's SSE stream is buffered into sentences (split on `.`/`?`/`!`/newline,
+  min 25 chars) so speech starts after the first phrase instead of the whole reply.
+- Each sentence is one `POST /v1/text-to-speech/{voice_id}/stream` call with
+  `model_id=eleven_flash_v2_5` (lowest latency tier), `output_format=mp3_44100_128`,
+  `previous_text` = the sentence before it for continuity.
+- Responses are fetched with overlap (next sentence requested while the current
+  one plays) into a `SpeechQueue`.
+- **Envelope**: each mp3 is decoded once (AVAudioFile), RMS computed per 40ms
+  window, normalized against the clip's own 95th percentile, smoothed with a
+  3-frame moving average. Playback is via `AVAudioEngine` player node (not
+  `AVAudioPlayer`) so `playerNode.lastRenderTime`/`playerTime` gives an accurate
+  "where are we in the buffer" index for mouth state, immune to jitter.
+- Mouth rules: open when `envelope[i] > 0.12` after smoothing, closed otherwise,
+  with a 60ms hold-open so it does not strobe. No mouth movement during silence
+  or while waiting on the network.
+
+### Blinking
+
+Random interval 2.5–6.5s, closed for 110ms, plus a 15% chance of a double blink.
+Suspended while `thinking` (it uses the half-lid eyes instead). Never blinks
+mid-word.
+
+## Art contract (final)
+
+Draw at **1536x2048** (4:3 portrait), transparent PNG, all five files identical
+canvas, character pre-aligned across layers:
+
+```
+body.png            base, always drawn
+eyes_open.png       default eyes
+eyes_closed.png     blink frame
+mouth_closed.png    resting mouth
+mouth_open.png      talking mouth
+eyes_half.png       OPTIONAL, used for the thinking pose if supplied
+```
+
+Loading order: `Documents/Avatar/` first, then the app bundle's
+`Avatar/` folder. Documents wins so the owner can SFTP new art onto the
+jailbroken device and relaunch — no rebuild for art changes. If any file is
+missing, the app renders that layer's fallback (a plain coloured shape) and says
+which file is missing in settings, rather than crashing or showing a blank
+screen. `body.png` missing and no bundled fallback = error screen.
+
+Draw order bottom→top: body, eyes, mouth. Layers are scaled to fit the screen
+with aspect preserved and are *not* individually positioned — the PNGs carry
+their own alignment.
+
+### Configuration
+
+Settings screen (long-press the avatar, or a gear that fades in on tap):
+- DeepSeek API key, ElevenLabs API key — stored in the **Keychain** (file fallback if
+  the ad-hoc signature denies it, see Signing), never in UserDefaults, never logged.
+- DeepSeek model (default `deepseek-chat`), system prompt/persona (default in
+  code), ElevenLabs voice ID (with a "list voices" picker from `/v1/voices`),
+  wake phrase (default "hey temu gray"), VAD sensitivity, "test voice" button.
+- Keys are entered on-device. They are not in the repo, not in the IPA, and not
+  in CI secrets.
+
+### CI / build
+
+`.github/workflows/ios.yml`, `macos-15`:
+1. `swift test` in `AvatarCore/` — the logic suite.
+2. `brew install xcodegen`, `xcodegen generate`.
+3. `xcodebuild -scheme TemuGray -sdk iphoneos -destination 'generic/platform=iOS' -configuration Release CODE_SIGNING_ALLOWED=NO build`, then
+   `codesign -f -s - --entitlements TemuGray.entitlements TemuGray.app` (ad-hoc + entitlements, see Signing above).
+4. Zip `Payload/TemuGray.app` → `TemuGray.ipa`, upload as an artifact on every
+   push, and attach it to a GitHub Release on a `v*` tag.
+Repo is public (macOS runner minutes are free) but contains no secrets.
+
+Install path: download the IPA from the Release on the Linux host, then install
+to the jailbroken iPad (AppSync/ldid-tolerated ad-hoc signature).
+
+### Error handling
+
+Every network failure ends in a short spoken/visible line, never a silent hang:
+- STT fails → "my ears glitched" style line, back to idle.
+- DeepSeek fails/401 → one retry, then visible error; 401 also nudges the user
+  to settings.
+- TTS fails → speak nothing, but show the text reply in a caption bubble so the
+  answer is not lost.
+- No network at all → idle, small "offline" dot; keeps listening locally.
+- Keys missing → first launch goes straight to settings.
+
+### Privacy
+
+Mic audio only leaves the device as a discrete utterance clip when the VAD has
+decided someone spoke, and never during playback (the input tap is suspended
+while speaking, which also prevents the avatar hearing itself). Nothing else is
+recorded to disk beyond the current utterance WAV, which is deleted after upload.
+
+## Signing and Keychain (builder's call after review)
+
+Ad-hoc signing alone (`codesign -s -`) produces an app with no `application-identifier`
+entitlement, and `SecItemAdd` then fails with `errSecMissingEntitlement` on iOS 16+.
+That would silently kill the key storage requirement, so:
+
+- CI signs with `codesign -f -s - --entitlements TemuGray.entitlements` where the
+  plist carries `application-identifier` = `TEMUGRAY.temugray` and a matching
+  `keychain-access-groups`. Jailbroken installs (AppSync / ldid) accept that signature.
+- `KeyStore` tries Keychain first. On `errSecMissingEntitlement` it falls back to a
+  single file in `Application Support/keys.plist` with `.complete` file protection,
+  and the settings screen says which store is in use. The owner is never left with
+  a non-functional app because a signing detail went sideways.
+- App container survives reinstall only if the bundle id is stable, so the bundle id
+  is fixed at `com.nightwatchmaker.temugray` for all builds.
+
+## Session and context (builder's call)
+
+- A session is one app run. Context resets when the app is backgrounded for more
+  than 10 minutes, or on a shake/tap "new chat" button.
+- `ConversationStore` keeps the system prompt plus the last **12** turns; oldest
+  turns are dropped first. That bounds cost and stays far inside DeepSeek's
+  context limit even after a long evening.
+
+## Thinking pose (builder's call)
+
+No sixth art layer required. `eyes_half.png` is *optional*: if present it is used in
+`thinking`, otherwise `eyes_open` is drawn with a 55% vertical squash anchored at
+the top, which reads as a half-lid without new art. Missing art never blocks the build.
+
+## Barge-in (builder's call, v1)
+
+Not in v1. The input tap is suspended during playback, which stops the avatar hearing
+itself and costs nothing in complexity. Tapping the avatar while it speaks interrupts
+it (stops the queue, returns to `idle`). True barge-in needs voice-processing AEC and a
+live tap during playback; that lands with the streaming-STT upgrade, not now.
+
+## Art canvas (settled)
+
+iPad 7 is 4:3, and the owner will draw at 1536x2048 portrait, so the avatar fills
+the screen exactly with no letterboxing and nothing is cropped. Orientation locked.
+
+
+## Test strategy
+
+`AvatarCore` unit tests (run on every push, real feedback loop):
+- VAD: synthetic sine/noise buffers → correct start/end frame, adaptive floor
+  tracks a continuous hum, cough-length blips dropped.
+- WakeMatcher: exact, case/punctuation, "temu grey", "team a gray", phrase
+  mid-sentence, phrase-only, no-false-positive on "grey" alone.
+- Sentence chunker: stream fragments → sentences, no split inside "3.5".
+- Envelope: synthesized amplitude ramp → expected open/closed mask, silence →
+  all closed, hold-open respected.
+- ConversationStore: turn cap, system prompt always first, wake phrase stripped.
+
+Not testable without the device (accept, and verify manually on install):
+mic permission flow, actual audio session behaviour, animation smoothness,
+real STT accuracy, Keychain UX.
+
+## Open questions
+
+None blocking. Everything the reviewer flagged is either settled above as a builder's
+call or answered by the owner.
+
+## Decisions taken as the builder's call
+
+- Native over PWA (owner picked; recorded above).
+- Local VAD over streaming STT for v1, protocol seam left for streaming (owner picked).
+- `AVAudioEngine` + render-time-driven envelope instead of `AVAudioPlayer` and a
+  timer, because mouth/audio drift is the single most visible failure mode.
+- Per-sentence TTS requests instead of one request per reply: latency is the
+  difference between "it answers" and "it thinks for four seconds".
+- `AvatarCore` as a separate SPM package: without a Mac, the only code we can
+  prove is code that runs under `swift test` in CI.
+- Art loaded from `Documents/Avatar` before bundle, so the owner can iterate on
+  art over SFTP without a rebuild.
