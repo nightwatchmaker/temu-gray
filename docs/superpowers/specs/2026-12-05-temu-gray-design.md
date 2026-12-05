@@ -320,14 +320,18 @@ That would silently kill the key storage requirement, so:
 ## Memory (replaces the earlier session-reset idea)
 
 The avatar is **one continuous conversation**. It does not forget when the app
-closes. Memory lives on-device in SQLite (WAL, no server, no sync), in three tiers:
+closes. Memory lives on-device in three plain files (no server, no sync, no database):
 
 ```
-turns       every message ever exchanged: session_id, role, text, ts
-facts       durable things worth recalling: text, kind, importance,
-            created, last_used, used_count, source_turn
-summaries   one short digest per past session, written when a session ages out
+turns.jsonl    append-only log of every message: session_id, role, text, ts
+facts.json     durable things worth recalling, written atomically
+summaries.json one short digest per past session
 ```
+
+Files rather than SQLite: at this scale (a few thousand turns, 2000-fact cap) a
+database buys nothing, and plain files keep the whole store testable on the Linux
+dev box where this code is actually verified. If memory ever outgrows this, the
+`MemoryStore` interface is the seam to swap in SQLite.
 
 - **Remembering**: after each reply, a second cheap DeepSeek call
   (`max_tokens ~300`, strict JSON) pulls out durable facts —
@@ -336,11 +340,12 @@ summaries   one short digest per past session, written when a session ages out
 - **Dedupe**: normalised token Jaccard > 0.8 against an existing fact updates
   importance and `last_used` instead of inserting a duplicate. So "my dog is called
   Bean" said three times stays one fact.
-- **Recall**: on every user utterance, tokens go through FTS5 over facts and
-  summaries; score = 0.6 × bm25 (normalised) + 0.25 × importance + 0.15 × recency
-  (14-day half-life). Top 8 facts are injected into the system prompt as
-  "What you remember about them: …". The last 20 turns are always sent verbatim.
-  No embedding model needed, so no extra vendor and no per-turn vector cost.
+- **Recall**: on every user utterance, the query's content words are matched against
+  each fact's words (stopwords dropped); score = 0.6 × overlap + 0.25 × importance +
+  0.15 × recency (14-day half-life), and only facts with a real word overlap compete.
+  Top 8 are injected into the system prompt as "What you remember about them: …".
+  The last 20 turns are always sent verbatim. Ranking is a pure function, so it is
+  unit-tested rather than emerged.
 - **Consolidation**: when a session has been idle > 6h and has > 10 turns, its
   turns are summarised into one 3-line digest (one DeepSeek call). Transcripts are
   never deleted, so nothing is lost, and the digest keeps prompts short.
@@ -382,11 +387,9 @@ touches the pinned block (which keeps the prompt cache warm), and is skipped ent
 if the "remember things" toggle is off. The debug overlay shows the estimated token
 count and the last compression result.
 
-### Why not embeddings
+### Why not a vector store
 
-DeepSeek offers no embedding endpoint, and a vector DB in the app adds a dependency and a per-turn cost for a device that will hold a few thousand facts
-at most. FTS5 + importance + recency is enough at this scale, and it runs on the CI
-runner so it is testable without a device.
+DeepSeek offers no embedding endpoint, and a vector index adds a dependency and a per-turn cost for a device that will hold a few thousand facts at most. Word overlap + importance + recency is enough at this scale, and it runs on the CI runner so it is testable without a device.
 
 ## Thinking pose (builder's call)
 

@@ -1,5 +1,5 @@
 import XCTest
-import CoreGraphics
+import Foundation
 @testable import AvatarCore
 
 final class AnimationTests: XCTestCase {

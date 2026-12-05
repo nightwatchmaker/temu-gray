@@ -6,7 +6,7 @@ let package = Package(
     platforms: [.iOS(.v16), .macOS(.v13)],
     products: [.library(name: "AvatarCore", targets: ["AvatarCore"])],
     targets: [
-        .target(name: "AvatarCore", linkerSettings: [.linkedLibrary("sqlite3")]),
+        .target(name: "AvatarCore"),
         .testTarget(name: "AvatarCoreTests", dependencies: ["AvatarCore"])
     ]
 )
