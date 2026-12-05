@@ -26,6 +26,7 @@ final class MicCapture {
     private var preRoll: [[Float]] = []
     private var captured: [Float] = []
     private var isRunning = false
+    private var listening = true
 
     private let frameSamples = 320          // 20ms at 16kHz
     private let preRollFrames = 10          // 200ms of lead-in so the first word is not clipped
@@ -77,6 +78,19 @@ final class MicCapture {
         isRunning = false
     }
 
+    /// Suspends endpointing without tearing the engine down. Used while the avatar
+    /// is speaking so it cannot hear itself and wake up on its own voice.
+    func setListening(_ listening: Bool) {
+        processQueue.async {
+            self.listening = listening
+            if !listening {
+                self.pending.removeAll()
+                self.captured.removeAll()
+                self.preRoll.removeAll()
+            }
+        }
+    }
+
     // MARK: - Audio thread
 
     private func convert(_ buffer: AVAudioPCMBuffer) -> [Float]? {
@@ -102,6 +116,7 @@ final class MicCapture {
     // MARK: - Processing queue
 
     private func consume(_ samples: [Float]) {
+        guard listening else { return }
         pending.append(contentsOf: samples)
 
         while pending.count >= frameSamples {

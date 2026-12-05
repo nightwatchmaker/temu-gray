@@ -6,6 +6,7 @@ struct ContentView: View {
     @StateObject private var settings: Settings
     @StateObject private var controller: AvatarController
     @State private var showSettings = false
+    @State private var showDebug = false
 
     @MainActor
     init() {
@@ -46,6 +47,9 @@ struct ContentView: View {
         }
         .statusBarHidden(true)
         .contentShape(Rectangle())
+        .onTapGesture(count: 3) {
+            showDebug = true
+        }
         .onTapGesture {
             switch controller.state {
             case .speaking:
@@ -60,6 +64,9 @@ struct ContentView: View {
         }
         .sheet(isPresented: $showSettings) {
             SettingsView(settings: settings, controller: controller)
+        }
+        .sheet(isPresented: $showDebug) {
+            DebugOverlay(controller: controller, settings: settings)
         }
     }
 

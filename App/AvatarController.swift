@@ -61,6 +61,7 @@ final class AvatarController: ObservableObject {
 
         player.onDrained = { [weak self] in
             guard let self else { return }
+            self.mic?.setListening(true)
             if self.state == .speaking || self.state == .thinking { self.state = .idle }
             self.updateFrame()
         }
@@ -86,6 +87,7 @@ final class AvatarController: ObservableObject {
 
     func interrupt() {
         player.stop()
+        mic?.setListening(true)
         state = .idle
         updateFrame()
     }
@@ -206,6 +208,7 @@ final class AvatarController: ObservableObject {
                                                 previousText: previous,
                                                 voiceID: settings.voiceID)
             previous = sentence
+            mic?.setListening(false)
             player.enqueue(audio)
             if state != .speaking { state = .speaking }
         } catch {
