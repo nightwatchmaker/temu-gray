@@ -169,6 +169,32 @@ treated as the ack-only case.
   3-frame moving average. Playback is via `AVAudioEngine` player node (not
   `AVAudioPlayer`) so `playerNode.lastRenderTime`/`playerTime` gives an accurate
   "where are we in the buffer" index for mouth state, immune to jitter.
+### Debug avatar: spheres (build v1, no assets needed)
+
+Before any art exists, the avatar renders procedurally so the whole pipeline is
+installable and testable on day one:
+
+- **idle** — one sphere, diameter 0.55 x screen width, cool blue, sitting slightly
+  low in frame.
+- **talking** (mouth open) — the same sphere grows to 0.62 x width, green, animated
+  with a 80ms ease-out on each open/close. This makes the TTS envelope visible
+  instantly: if the sphere pumps in time with the voice, the mouth driver is right.
+- **blink** — sphere squashes vertically to 0.55 scale for 110ms (a squash instead
+  of a second sphere, so blink and mouth can be seen at once).
+- **thinking** — sphere pulses 0.98–1.02 and turns amber.
+- **error** — red tint, 300ms, then back to idle.
+- A small row of dots under the sphere (listening / thinking) is drawn by the UI
+  layer, not the avatar, so it survives the art swap.
+
+The sphere is a `AvatarSource` implementation alongside `PNGArtSource`; settings
+switch between "debug spheres" and "PNG frames", defaulting to spheres until art
+exists. Nothing in the audio, chat or state code knows which one is drawing.
+
+A `DEBUG`-only overlay (triple-tap, hidden in release) shows: current state, live
+RMS, envelope index, last transcript, wake match score, and per-stage latency
+(STT / DeepSeek first token / TTS first byte / playback). With no Mac available,
+that overlay is the only real way to diagnose a bad install without guesswork.
+
 ### Frame selection (the whole animation)
 
 There is no compositing. `AvatarView` holds one `Image` and picks which of the four
@@ -319,6 +345,9 @@ the screen exactly with no letterboxing and nothing is cropped. Orientation lock
 - FrameSelector: the four (eyesOpen, mouthOpen) pairs map to the four filenames,
   blink-during-speech picks eyes_closed_mouth_open, missing file degrades to the
   documented nearest frame.
+- SphereGeometry: idle/talk diameters, blink squash, thinking pulse all derive from
+  the same frame enum the PNG renderer uses, so debug mode genuinely exercises the
+  production path.
 - ConversationStore: turn cap, system prompt always first, wake phrase stripped.
 
 Not testable without the device (accept, and verify manually on install):
