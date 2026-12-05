@@ -15,12 +15,18 @@ struct SettingsView: View {
         NavigationStack {
             Form {
                 Section("API keys") {
-                    SecureField("DeepSeek API key", text: $settings.deepseekKey)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                    SecureField("ElevenLabs API key", text: $settings.elevenLabsKey)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
+                    LabeledContent("DeepSeek API key") {
+                        SecureField("sk-…", text: $settings.deepseekKey)
+                            .multilineTextAlignment(.trailing)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                    }
+                    LabeledContent("ElevenLabs API key") {
+                        SecureField("sk_…", text: $settings.elevenLabsKey)
+                            .multilineTextAlignment(.trailing)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                    }
                     LabeledContent("Stored in",
                                    value: KeyStore.shared.backend == .keychain ? "Keychain" : "Protected file")
                 }
