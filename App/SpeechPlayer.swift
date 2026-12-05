@@ -77,9 +77,11 @@ final class SpeechPlayer: NSObject, ObservableObject, AVAudioPlayerDelegate {
         }
     }
 
-    func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
-        self.player = nil
-        playNext()
+    nonisolated func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
+        Task { @MainActor in
+            self.player = nil
+            self.playNext()
+        }
     }
 
     // MARK: - Mouth
@@ -107,7 +109,7 @@ final class SpeechPlayer: NSObject, ObservableObject, AVAudioPlayerDelegate {
         } else {
             player.updateMeters()
             let decibels = player.averagePower(forChannel: 0)   // -160...0
-            let level = pow(10, decibels / 20)
+            let level = pow(10.0, Double(decibels) / 20.0)
             open = level > 0.02
         }
 
@@ -118,12 +120,13 @@ final class SpeechPlayer: NSObject, ObservableObject, AVAudioPlayerDelegate {
 
     static func envelopeMask(for url: URL) -> [Bool] {
         guard let file = try? AVAudioFile(forReading: url) else { return [] }
-        let frames = AVAudioFrameCount(min(file.length, AVAudioFrameCount(44_100 * 30)))
+        let maxFrames: AVAudioFramePosition = 44_100 * 30
+        let frames = AVAudioFrameCount(min(file.length, maxFrames))
         guard frames > 0,
               let buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: frames)
         else { return [] }
         guard (try? file.read(into: buffer)) != nil, let channel = buffer.floatChannelData?[0] else { return [] }
-        let samples = Array(UnsafeBufferPointer(start: channel, count: Int(buffer.frameLength)))
+        let samples = Array(UnsafeBufferPointer<Float>(start: channel, count: Int(buffer.frameLength)))
         let envelope = Envelope.from(samples: samples, sampleRate: file.processingFormat.sampleRate)
         return Envelope.openMask(envelope)
     }

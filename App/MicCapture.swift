@@ -96,7 +96,7 @@ final class MicCapture {
             return buffer
         }
         guard status != .error, let channel = output.floatChannelData?[0] else { return nil }
-        return Array(UnsafeBufferPointer(start: channel, count: Int(output.frameLength)))
+        return Array(UnsafeBufferPointer<Float>(start: channel, count: Int(output.frameLength)))
     }
 
     // MARK: - Processing queue

@@ -7,6 +7,7 @@ struct ContentView: View {
     @StateObject private var controller: AvatarController
     @State private var showSettings = false
 
+    @MainActor
     init() {
         let settings = Settings()
         _settings = StateObject(wrappedValue: settings)
