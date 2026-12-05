@@ -11,6 +11,9 @@ concurrency:
   group: ios-${{ github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: write
+
 jobs:
   core-tests:
     runs-on: macos-15
