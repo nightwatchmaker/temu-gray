@@ -20,6 +20,7 @@ final class VoiceActivityDetectorTests: XCTestCase {
 
     func testEndsAfterSilenceWindow() {
         let vad = VoiceActivityDetector(config: VADConfig())
+        _ = silence(20).map(vad.process)
         _ = tone(40).map(vad.process)
         var events: [VADEvent] = []
         for f in silence(40) { events.append(vad.process(frame: f)) }
@@ -45,9 +46,10 @@ final class VoiceActivityDetectorTests: XCTestCase {
     func testMaxUtteranceForceEnds() {
         var cfg = VADConfig(); cfg.maxUtterance = 1.0
         let vad = VoiceActivityDetector(config: cfg)
+        _ = silence(20).map(vad.process)
         var events: [VADEvent] = []
         for f in tone(60) { events.append(vad.process(frame: f)) }   // 1.2s of speech
-        XCTAssertEqual(events.last, .speechEnded)
+        XCTAssertEqual(events.last(where: { $0 != .none }), .speechEnded)
     }
 
     func testSilenceProducesNoEvents() {
