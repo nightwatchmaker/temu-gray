@@ -147,10 +147,16 @@ settings screen without a rebuild (and asserted in tests).
 ### Wake matching
 
 Normalize the transcript (lowercase, strip punctuation, collapse spaces), then:
-1. exact-phrase contains, at any position;
-2. else fuzzy: sliding window over the words, Levenshtein distance against the
-   wake phrase's word count ±1, accept if normalized edit distance ≤ 0.25.
-3. `keyterms` on the STT request is seeded with the wake phrase, which the API
+1. exact contiguous phrase match, at any position, including the phrase minus its
+   greeting word ("temu gray" for "hey temu gray");
+2. else word-level fuzzy: sliding window, normalized Levenshtein over the compacted
+   words, accept if ratio ≤ 0.34;
+3. else consonant skeleton: vowels dropped from both sides, accept if ratio ≤ 0.28.
+   This is what catches "team a gray" (skeleton `tmgry`), which no word-level
+   distance would accept without also accepting unrelated sentences.
+   Both fuzzy tiers require an anchor: some word in the window must itself look like
+   the phrase's last word, so "the sky is gray today" cannot wake it on "gray".
+4. `keyterms` on the STT request is seeded with the wake phrase, which the API
    supports specifically for this ("bias the transcription towards these words").
 If the transcript *is only* the wake phrase, play the ack chime and go straight
 back to `listening` for the actual question. Otherwise the remainder after the
