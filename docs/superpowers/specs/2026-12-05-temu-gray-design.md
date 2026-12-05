@@ -109,7 +109,7 @@ animation, chat or UI code.
                         |
                    SpeechQueue -> AudioEnvelope (pure logic) -> MouthDriver
                         |
-                   AvatarView (4 layers, Core Animation)
+                   AvatarView (4 pre-rendered full frames, swapped)
 ```
 
 Everything boxed above as "pure logic" lives in the `AvatarCore` Swift package,
@@ -169,9 +169,25 @@ treated as the ack-only case.
   3-frame moving average. Playback is via `AVAudioEngine` player node (not
   `AVAudioPlayer`) so `playerNode.lastRenderTime`/`playerTime` gives an accurate
   "where are we in the buffer" index for mouth state, immune to jitter.
-- Mouth rules: open when `envelope[i] > 0.12` after smoothing, closed otherwise,
-  with a 60ms hold-open so it does not strobe. No mouth movement during silence
-  or while waiting on the network.
+### Frame selection (the whole animation)
+
+There is no compositing. `AvatarView` holds one `Image` and picks which of the four
+frames to show; every frame already contains the body, so a swap is atomic and
+cannot misalign anything.
+
+```
+eyesOpen = !blinking
+mouthOpen = envelope[playbackFrame] > 0.12   (only while speaking)
+frame = (eyesOpen ? "eyes_open" : "eyes_closed") + "_mouth_" + (mouthOpen ? "open" : "closed")
+```
+
+- Mouth: 60ms hold-open after the last above-threshold window so it does not strobe,
+  and hard swaps only (a crossfade would smear the pixel art). No mouth movement
+  during silence or while waiting on the network.
+- Blink beats mouth: if a blink lands mid-word, the eyes_closed_mouth_open frame is
+  shown, so the mouth keeps moving and the avatar does not freeze to blink.
+- Because both axes are independent and all four combinations exist, there is no
+  "unhandled" visual state.
 
 ### Blinking
 
@@ -179,30 +195,29 @@ Random interval 2.5–6.5s, closed for 110ms, plus a 15% chance of a double blin
 Suspended while `thinking` (it uses the half-lid eyes instead). Never blinks
 mid-word.
 
-## Art contract (final)
+### Art contract (final)
 
-Draw at **1536x2048** (4:3 portrait), transparent PNG, all five files identical
-canvas, character pre-aligned across layers:
+Four **complete** frames, each with the body already in it — nothing is layered or
+composited. All four are 1536x2048 (4:3 portrait), transparent PNG, character in the
+exact same position in every file, so swapping between them never shifts a pixel:
 
 ```
-body.png            base, always drawn
-eyes_open.png       default eyes
-eyes_closed.png     blink frame
-mouth_closed.png    resting mouth
-mouth_open.png      talking mouth
-eyes_half.png       OPTIONAL, used for the thinking pose if supplied
+eyes_open_mouth_closed.png     idle
+eyes_closed_mouth_closed.png   blink
+eyes_open_mouth_open.png       talking
+eyes_closed_mouth_open.png     talking + blink
 ```
 
-Loading order: `Documents/Avatar/` first, then the app bundle's
-`Avatar/` folder. Documents wins so the owner can SFTP new art onto the
-jailbroken device and relaunch — no rebuild for art changes. If any file is
-missing, the app renders that layer's fallback (a plain coloured shape) and says
-which file is missing in settings, rather than crashing or showing a blank
-screen. `body.png` missing and no bundled fallback = error screen.
+`eyes_half_mouth_closed.png` is OPTIONAL; if supplied it is used for the thinking
+pose instead of the squashed eyes_open frame.
 
-Draw order bottom→top: body, eyes, mouth. Layers are scaled to fit the screen
-with aspect preserved and are *not* individually positioned — the PNGs carry
-their own alignment.
+Loading order: `Documents/Avatar/` first, then the app bundle's `Avatar/` folder.
+Documents wins so the owner can SFTP new frames onto the jailbroken device and
+relaunch — no rebuild for art changes. A missing frame falls back to the nearest
+available state (mouth_open → idle if a talking frame is absent; blink → idle if a
+blink frame is absent), and settings lists exactly which files are missing and
+where it looked. Nothing about missing art is fatal: the idle frame is the only
+one truly required, and even that has a bundled placeholder.
 
 ### Configuration
 
@@ -273,9 +288,10 @@ That would silently kill the key storage requirement, so:
 
 ## Thinking pose (builder's call)
 
-No sixth art layer required. `eyes_half.png` is *optional*: if present it is used in
-`thinking`, otherwise `eyes_open` is drawn with a 55% vertical squash anchored at
-the top, which reads as a half-lid without new art. Missing art never blocks the build.
+No fifth frame required. `eyes_half_mouth_closed.png` is optional: if present it is
+shown in `thinking`, otherwise the eyes_open frame is drawn with a 55% vertical
+squash anchored at the top, which reads as a half-lid without new art. Missing art
+never blocks the build.
 
 ## Barge-in (builder's call, v1)
 
@@ -300,6 +316,9 @@ the screen exactly with no letterboxing and nothing is cropped. Orientation lock
 - Sentence chunker: stream fragments → sentences, no split inside "3.5".
 - Envelope: synthesized amplitude ramp → expected open/closed mask, silence →
   all closed, hold-open respected.
+- FrameSelector: the four (eyesOpen, mouthOpen) pairs map to the four filenames,
+  blink-during-speech picks eyes_closed_mouth_open, missing file degrades to the
+  documented nearest frame.
 - ConversationStore: turn cap, system prompt always first, wake phrase stripped.
 
 Not testable without the device (accept, and verify manually on install):
@@ -319,6 +338,9 @@ call or answered by the owner.
   timer, because mouth/audio drift is the single most visible failure mode.
 - Per-sentence TTS requests instead of one request per reply: latency is the
   difference between "it answers" and "it thinks for four seconds".
+- Full-frame swapping instead of a layered body/eyes/mouth composite: the owner
+  draws four complete frames, so there is nothing to align at runtime and no way
+  for a layer to drift. (Owner's call, and the simpler architecture.)
 - `AvatarCore` as a separate SPM package: without a Mac, the only code we can
   prove is code that runs under `swift test` in CI.
 - Art loaded from `Documents/Avatar` before bundle, so the owner can iterate on
