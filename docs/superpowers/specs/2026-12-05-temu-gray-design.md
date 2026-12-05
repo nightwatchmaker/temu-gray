@@ -17,7 +17,8 @@ like their character, not a generic avatar.
 1. Wake-phrase driven, hands free. No tapping to talk after setup.
 2. Fullscreen avatar with 4-state animation (blink x mouth) and mouth movement
    driven by the actual TTS audio, not a fake timer.
-3. Real conversation: DeepSeek replies, multi-turn memory within a session.
+3. Real conversation with persistent memory: DeepSeek replies, and the avatar
+   remembers facts across launches, not just within one sitting.
 4. Owner's own art, swappable on-device without rebuilding the app.
 5. Installable as a normal home-screen app on a jailbroken iPad, built by CI.
 
@@ -101,7 +102,8 @@ animation, chat or UI code.
                         |
                    WakeMatcher               (pure logic, testable)
                         |  wake found -> strip phrase -> command text
-                   ConversationStore         (rolling turns, system prompt)
+                   ConversationStore  <-->  MemoryStore (SQLite: turns/facts/summaries)
+                        |                  recall before, extract after
                         |
                    DeepSeekClient  (SSE stream) ---> sentences
                         |
@@ -253,6 +255,8 @@ Settings screen (long-press the avatar, or a gear that fades in on tap):
 - DeepSeek model (default `deepseek-chat`), system prompt/persona (default in
   code), ElevenLabs voice ID (with a "list voices" picker from `/v1/voices`),
   wake phrase (default "hey temu gray"), VAD sensitivity, "test voice" button.
+- "Remember things" toggle, a memory screen listing stored facts (delete one, forget
+  all, export/import JSON), and how many turns are stored.
 - Keys are entered on-device. They are not in the repo, not in the IPA, and not
   in CI secrets.
 
@@ -285,8 +289,10 @@ Every network failure ends in a short spoken/visible line, never a silent hang:
 
 Mic audio only leaves the device as a discrete utterance clip when the VAD has
 decided someone spoke, and never during playback (the input tap is suspended
-while speaking, which also prevents the avatar hearing itself). Nothing else is
-recorded to disk beyond the current utterance WAV, which is deleted after upload.
+while speaking, which also prevents the avatar hearing itself). The utterance WAV
+is deleted after upload. The **conversation itself** is kept on-device in SQLite
+(see Memory) so context survives relaunches; that store is local, inspectable,
+exportable and deletable from settings, and credentials are refused at extraction.
 
 ## Signing and Keychain (builder's call after review)
 
@@ -304,13 +310,46 @@ That would silently kill the key storage requirement, so:
 - App container survives reinstall only if the bundle id is stable, so the bundle id
   is fixed at `com.nightwatchmaker.temugray` for all builds.
 
-## Session and context (builder's call)
+## Memory (replaces the earlier session-reset idea)
 
-- A session is one app run. Context resets when the app is backgrounded for more
-  than 10 minutes, or on a shake/tap "new chat" button.
-- `ConversationStore` keeps the system prompt plus the last **12** turns; oldest
-  turns are dropped first. That bounds cost and stays far inside DeepSeek's
-  context limit even after a long evening.
+The avatar is **one continuous conversation**. It does not forget when the app
+closes. Memory lives on-device in SQLite (WAL, no server, no sync), in three tiers:
+
+```
+turns       every message ever exchanged: session_id, role, text, ts
+facts       durable things worth recalling: text, kind, importance,
+            created, last_used, used_count, source_turn
+summaries   one short digest per past session, written when a session ages out
+```
+
+- **Remembering**: after each reply, a second cheap DeepSeek call
+  (`max_tokens ~300`, strict JSON) pulls out durable facts —
+  `{"facts":[{"text":"…","importance":0.0-1.0,"kind":"person|preference|event|fact"}]}`.
+  Toggleable in settings ("remember things"), on by default.
+- **Dedupe**: normalised token Jaccard > 0.8 against an existing fact updates
+  importance and `last_used` instead of inserting a duplicate. So "my dog is called
+  Bean" said three times stays one fact.
+- **Recall**: on every user utterance, tokens go through FTS5 over facts and
+  summaries; score = 0.6 × bm25 (normalised) + 0.25 × importance + 0.15 × recency
+  (14-day half-life). Top 8 facts are injected into the system prompt as
+  "What you remember about them: …". The last 20 turns are always sent verbatim.
+  No embedding model needed, so no extra vendor and no per-turn vector cost.
+- **Consolidation**: when a session has been idle > 6h and has > 10 turns, its
+  turns are summarised into one 3-line digest (one DeepSeek call). Transcripts are
+  never deleted, so nothing is lost, and the digest keeps prompts short.
+- **Budget**: facts capped at 2000; when full, lowest `importance × recency` is
+  pruned. Payload per turn stays under ~4k tokens regardless of history length.
+- **Privacy**: memory never leaves the device. Settings shows the fact list with
+  delete-one and forget-everything, plus export/import as JSON. Anything that looks
+  like a credential (contains "api key", "password", "token", or matches a stored key
+  string) is refused at extraction time, never written.
+- **Inspectable**: the same list is what makes the memory debuggable over the debug
+  overlay — "why did it say that" has an answer on screen.
+
+Why not embeddings: DeepSeek offers no embedding endpoint, and a vector DB in the app
+adds a dependency and a per-turn cost for a device that will hold a few thousand facts
+at most. FTS5 + importance + recency is enough at this scale, and it runs on the CI
+runner so it is testable without a device.
 
 ## Thinking pose (builder's call)
 
@@ -349,6 +388,10 @@ the screen exactly with no letterboxing and nothing is cropped. Orientation lock
   the same frame enum the PNG renderer uses, so debug mode genuinely exercises the
   production path.
 - ConversationStore: turn cap, system prompt always first, wake phrase stripped.
+- MemoryStore: schema creation + migration, turn append, fact insert/dedupe by
+  Jaccard, FTS5 recall ordering (relevance beats recency, recency breaks ties),
+  pruning at the 2000 cap, credential refusal, summary trigger after 6h idle,
+  export → import round-trip preserving ids and timestamps.
 
 Not testable without the device (accept, and verify manually on install):
 mic permission flow, actual audio session behaviour, animation smoothness,
