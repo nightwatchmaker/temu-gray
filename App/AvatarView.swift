@@ -1,33 +1,31 @@
 import SwiftUI
 import AvatarCore
 
-/// Debug avatar: one sphere whose size and colour encode the frame, so the whole
-/// state machine is visible before any art exists.
 struct AvatarView: View {
-    @State private var frame: AvatarFrame = .idle
+    let frame: AvatarFrame
+    let source: AvatarSource
+    let art: ArtLoader
 
     var body: some View {
         GeometryReader { proxy in
-            let size = SphereGeometry.size(for: frame)
-            let diameter = proxy.size.width * size.width
-            let height = proxy.size.width * size.height
-
-            ZStack {
+            if source == .pngFrames, let image = art.image(for: frame) {
+                Image(uiImage: image)
+                    .resizable()
+                    .scaledToFit()
+                    .frame(width: proxy.size.width, height: proxy.size.height)
+            } else {
+                let size = SphereGeometry.size(for: frame)
                 Circle()
-                    .fill(color(for: frame))
-                    .frame(width: diameter, height: height)
+                    .fill(color)
+                    .frame(width: proxy.size.width * size.width,
+                           height: proxy.size.width * size.height)
                     .animation(.easeOut(duration: 0.08), value: frame)
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .contentShape(Rectangle())
-            .onTapGesture {
-                // Temporary: proves the frame path before audio exists.
-                frame = (frame == .idle) ? .talk : .idle
+                    .frame(width: proxy.size.width, height: proxy.size.height)
             }
         }
     }
 
-    private func color(for frame: AvatarFrame) -> Color {
+    private var color: Color {
         switch frame {
         case .idle, .blink: return .blue
         case .talk, .talkBlink: return .green
